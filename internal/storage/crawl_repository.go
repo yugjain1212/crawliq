@@ -123,3 +123,21 @@ func (r *CrawlRepository) Delete(ctx context.Context, id int64) error {
 	}
 	return nil
 }
+// UpdateProgress writes the counters while a crawl is still running.
+func (r *CrawlRepository) UpdateProgress(ctx context.Context, id int64, total, success, failed int) error {
+	const query = `UPDATE crawls SET total_pages = $1, success_pages = $2, failed_pages = $3 WHERE id = $4`
+	if _, err := r.db.Exec(ctx, query, total, success, failed, id); err != nil {
+		return fmt.Errorf("updating crawl %d progress: %w", id, err)
+	}
+	return nil
+}
+
+// FailStale marks every unfinished crawl as failed.
+func (r *CrawlRepository) FailStale(ctx context.Context) error {
+	const query = `UPDATE crawls SET status = $1, finished_at = now() WHERE status IN ($2, $3)`
+	_, err := r.db.Exec(ctx, query, models.CrawlStatusFailed, models.CrawlStatusPending, models.CrawlStatusRunning)
+	if err != nil {
+		return fmt.Errorf("failing stale crawls: %w", err)
+	}
+	return nil
+}

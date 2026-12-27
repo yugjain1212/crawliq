@@ -55,6 +55,10 @@ type CrawlerConfig struct {
 	PerDomainDelay   time.Duration `mapstructure:"per_domain_delay"`
 	RespectRobotsTxt bool          `mapstructure:"respect_robots_txt"`
 	MaxPagesPerCrawl int           `mapstructure:"max_pages_per_crawl"`
+	MaxDepth         int           `mapstructure:"max_depth"`
+	MaxBodyBytes     int64         `mapstructure:"max_body_bytes"`
+	// AllowPrivateNetworks disables the SSRF guard. Local testing only.
+	AllowPrivateNetworks bool `mapstructure:"allow_private_networks"`
 }
 
 type LogConfig struct {
@@ -138,9 +142,13 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("crawler.request_timeout", "15s")
 	v.SetDefault("crawler.max_redirects", 5)
 	v.SetDefault("crawler.user_agent", "CrawlIQBot/1.0 (+https://github.com/yugjain1212/crawliq)")
-	v.SetDefault("crawler.per_domain_delay", "0s")
+	v.SetDefault("crawler.per_domain_delay", "200ms")
 	v.SetDefault("crawler.respect_robots_txt", true)
 	v.SetDefault("crawler.max_pages_per_crawl", 5000)
+
+	v.SetDefault("crawler.max_depth", 3)
+	v.SetDefault("crawler.max_body_bytes", 5<<20)
+	v.SetDefault("crawler.allow_private_networks", false)
 
 	// Log
 	v.SetDefault("log.level", "info")

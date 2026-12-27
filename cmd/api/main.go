@@ -22,6 +22,7 @@ import (
 	"github.com/yugjain1212/crawliq/internal/api/routes"
 	"github.com/yugjain1212/crawliq/internal/crawler"
 	"github.com/yugjain1212/crawliq/internal/logger"
+	"github.com/yugjain1212/crawliq/internal/netguard"
 	"github.com/yugjain1212/crawliq/internal/service"
 	"github.com/yugjain1212/crawliq/internal/sitemap"
 	"github.com/yugjain1212/crawliq/internal/storage"
@@ -71,13 +72,24 @@ func run() error {
 
 	fetcher := crawler.NewFetcher(cfg.Crawler.RequestTimeout, cfg.Crawler.MaxRedirects, cfg.Crawler.UserAgent)
 	crwlr := crawler.NewCrawler(fetcher)
+	transport := netguard.Transport(cfg.Crawler.AllowPrivateNetworks)
+	fetcher.Configure(transport, cfg.Crawler.MaxBodyBytes)
+	crwlr.SetPerHostDelay(cfg.Crawler.PerDomainDelay)
 
 	workerPool := workers.NewPool(cfg.Crawler.Workers, cfg.Crawler.RequestTimeout, crwlr.ProcessJob)
 	dispatcher := workers.NewDispatcher(workerPool)
 
 	discoverer := sitemap.NewDiscoverer(cfg.Crawler.RequestTimeout, cfg.Crawler.UserAgent)
 
+	discoverer.SetTransport(transport)
+
 	crawlSvc := service.NewCrawlService(crawlRepo, pageRepo, discoverer, dispatcher, cfg.Crawler)
+
+	// Crawls left "running" by a previous crash or restart can never
+	// finish, so close them off. (Assumes a single API instance.)
+	if err := crawlRepo.FailStale(rootCtx); err != nil {
+		return fmt.Errorf("recovering stale crawls: %w", err)
+	}
 
 	// Set Gin to release mode in production for the perf + log-noise
 	// benefits. main.go is the only place that should ever set this.
@@ -125,6 +137,8 @@ func run() error {
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("graceful shutdown failed: %w", err)
 	}
+
+	crawlSvc.Shutdown(shutdownCtx)
 
 	log.Info().Msg("server shut down cleanly")
 	return nil

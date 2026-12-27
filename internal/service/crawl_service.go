@@ -18,6 +18,7 @@ import (
 
 	"github.com/yugjain1212/crawliq/config"
 	"github.com/yugjain1212/crawliq/internal/models"
+	"github.com/yugjain1212/crawliq/internal/audit"
 	"github.com/yugjain1212/crawliq/internal/sitemap"
 	"github.com/yugjain1212/crawliq/internal/storage"
 	"github.com/yugjain1212/crawliq/internal/workers"
@@ -45,6 +46,25 @@ type CrawlService struct {
 	// normalized website URL to the crawl id currently running.
 	inflight   map[string]int64
 	inflightMu sync.Mutex
+
+	// ctx is cancelled on shutdown; wg tracks running crawls.
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// Shutdown stops running crawls and waits for them, up to ctx's deadline.
+func (s *CrawlService) Shutdown(ctx context.Context) {
+	s.cancel()
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // NewCrawlService assembles the service from its dependencies. Each
@@ -57,7 +77,10 @@ func NewCrawlService(
 	dispatcher *workers.Dispatcher,
 	cfg config.CrawlerConfig,
 ) *CrawlService {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &CrawlService{
+		ctx:        ctx,
+		cancel:     cancel,
 		crawlRepo:  crawlRepo,
 		pageRepo:   pageRepo,
 		discoverer: discoverer,
@@ -110,6 +133,7 @@ func (s *CrawlService) StartCrawl(ctx context.Context, in StartCrawlInput) (*mod
 	// context (decoupled from the HTTP request) so the caller can
 	// disconnect and the crawl still completes. The lifetime of the
 	// crawl is bounded by s.cfg.RequestTimeout per page.
+	s.wg.Add(1)
 	go s.runCrawl(crawl.ID, normalized)
 
 	return crawl, nil
@@ -158,6 +182,18 @@ func (s *CrawlService) GetCrawlPages(ctx context.Context, crawlID int64, opts st
 	return pages, total, nil
 }
 
+// GetCrawlIssues runs the SEO audit over a crawl's stored pages.
+func (s *CrawlService) GetCrawlIssues(ctx context.Context, crawlID int64) ([]audit.Issue, error) {
+	if _, err := s.GetCrawl(ctx, crawlID); err != nil {
+		return nil, err
+	}
+	a := audit.New()
+	if err := s.pageRepo.EachForAudit(ctx, crawlID, a.Add); err != nil {
+		return nil, err
+	}
+	return a.Issues(), nil
+}
+
 // GetPage looks up a single page by id.
 func (s *CrawlService) GetPage(ctx context.Context, id int64) (*models.Page, error) {
 	p, err := s.pageRepo.GetByID(ctx, id)
@@ -170,127 +206,96 @@ func (s *CrawlService) GetPage(ctx context.Context, id int64) (*models.Page, err
 	return p, nil
 }
 
-// runCrawl is the background pipeline: discover URLs via sitemap, fan
-// them out to the worker pool, persist results, and finalize the crawl
-// row. Errors here are logged and reflected in the final crawl status
-// — they never propagate back to the HTTP caller (who is long gone by
-// then anyway).
+// batchSize bounds how much page HTML is held in memory, and is how often the
+// crawl's counters are updated.
+const batchSize = 50
+
+// runCrawl is the background pipeline. It starts from the home page and the
+// sitemap, then follows links level by level up to MaxDepth.
 func (s *CrawlService) runCrawl(crawlID int64, website string) {
+	defer s.wg.Done()
 	defer func() {
 		s.inflightMu.Lock()
 		delete(s.inflight, website)
 		s.inflightMu.Unlock()
 	}()
 
-	log.Info().
-		Int64("crawl_id", crawlID).
-		Str("website", website).
-		Msg("starting crawl")
+	log.Info().Int64("crawl_id", crawlID).Str("website", website).Msg("starting crawl")
 
-	if err := s.crawlRepo.UpdateStatus(context.Background(), crawlID, models.CrawlStatusRunning); err != nil {
+	if err := s.crawlRepo.UpdateStatus(s.ctx, crawlID, models.CrawlStatusRunning); err != nil {
 		log.Error().Err(err).Int64("crawl_id", crawlID).Msg("failed to mark crawl as running")
 		s.markFailed(crawlID, "could not transition to running")
 		return
 	}
 
-	discoveryCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	discoveryCtx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
 	defer cancel()
 
+	allowed := func(string) bool { return true }
+	if s.cfg.RespectRobotsTxt {
+		allowed = s.discoverer.Robots(discoveryCtx, website)
+	}
+
+	var seeds []string
 	discovery, err := s.discoverer.Discover(discoveryCtx, website)
 	if err != nil {
-		log.Error().Err(err).Int64("crawl_id", crawlID).Msg("sitemap discovery failed")
-		s.markFailed(crawlID, "sitemap discovery failed: "+err.Error())
-		return
+		log.Warn().Err(err).Int64("crawl_id", crawlID).Msg("sitemap discovery failed")
+	} else {
+		seeds = discovery.URLs
 	}
 
-	urls := discovery.URLs
-	if len(urls) == 0 {
-		// Fall back to crawling just the website root when we couldn't
-		// find any sitemap — this makes the "POST /crawls for an
-		// obscure site" experience still produce something useful.
-		urls = []string{website}
-	}
+	f := newFrontier(website, s.cfg.MaxPagesPerCrawl, allowed)
+	level := f.add(append([]string{website}, seeds...))
+	total, success, failed := 0, 0, 0
+	var insertErr error
 
-	// Cap at the configured maximum so a misconfigured sitemap can't
-	// queue millions of jobs.
-	if s.cfg.MaxPagesPerCrawl > 0 && len(urls) > s.cfg.MaxPagesPerCrawl {
-		log.Warn().
-			Int64("crawl_id", crawlID).
-			Int("discovered", len(urls)).
-			Int("max", s.cfg.MaxPagesPerCrawl).
-			Msg("discovered more URLs than max_pages_per_crawl; truncating")
-		urls = urls[:s.cfg.MaxPagesPerCrawl]
-	}
+	for depth := 0; len(level) > 0 && insertErr == nil; depth++ {
+		var next []string
+		for start := 0; start < len(level) && insertErr == nil && s.ctx.Err() == nil; start += batchSize {
+			end := min(start+batchSize, len(level))
+			results := s.dispatcher.Dispatch(s.ctx, crawlID, level[start:end])
 
-	log.Info().
-		Int64("crawl_id", crawlID).
-		Int("url_count", len(urls)).
-		Int("sitemaps_found", discovery.SitemapsFound).
-		Msg("dispatching crawl jobs")
-
-	results := s.dispatcher.Dispatch(context.Background(), crawlID, urls)
-
-	s.persistAndFinalize(crawlID, results, len(discovery.Errors))
-}
-
-// persistAndFinalize converts worker results into Page models, bulk
-// inserts them, then updates the parent crawl row with the final
-// tally. A single bulk insert keeps the round-trip cost roughly O(1)
-// in number of pages instead of O(n).
-func (s *CrawlService) persistAndFinalize(crawlID int64, results []workers.Result, discoveryErrors int) {
-	pages := make([]*models.Page, 0, len(results))
-	success, failed := 0, 0
-
-	for _, r := range results {
-		if !r.Succeeded() {
-			failed++
-		} else {
-			// An HTTP 4xx/5xx still counts as a "successful fetch"
-			// (we got a response) but not a "successful page" — flag
-			// anything outside 2xx as failed for the crawl's stats.
-			if r.StatusCode != nil && *r.StatusCode >= 200 && *r.StatusCode < 300 {
-				success++
-			} else {
-				failed++
+			pages := make([]*models.Page, 0, len(results))
+			for _, r := range results {
+				if r.Succeeded() && *r.StatusCode >= 200 && *r.StatusCode < 300 {
+					success++
+				} else {
+					failed++
+				}
+				if depth < s.cfg.MaxDepth {
+					next = append(next, f.add(r.Links)...)
+				}
+				pages = append(pages, &models.Page{
+					CrawlID:        r.Job.CrawlID,
+					URL:            r.Job.URL,
+					StatusCode:     r.StatusCode,
+					ContentType:    r.ContentType,
+					ContentLength:  r.ContentLength,
+					ResponseTimeMs: r.ResponseTimeMs,
+					Title:          r.Title,
+					HTML:           r.HTML,
+					Error:          r.Error,
+				})
 			}
+			total += len(results)
+			insertErr = s.savePages(crawlID, pages, total, success, failed)
 		}
-
-		pages = append(pages, &models.Page{
-			CrawlID:        r.Job.CrawlID,
-			URL:            r.Job.URL,
-			StatusCode:     r.StatusCode,
-			ContentType:    r.ContentType,
-			ContentLength:  r.ContentLength,
-			ResponseTimeMs: r.ResponseTimeMs,
-			Title:          r.Title,
-			HTML:           r.HTML,
-			Error:          r.Error,
-		})
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	if _, err := s.pageRepo.BulkInsert(ctx, pages); err != nil {
-		log.Error().Err(err).Int64("crawl_id", crawlID).Msg("bulk insert of pages failed")
-		// Even if we couldn't persist the pages, still mark the crawl
-		// as completed with whatever counts we have — leaving it in
-		// "running" forever would be worse than reporting a failed
-		// terminal state.
+		if s.ctx.Err() != nil {
+			break
+		}
+		level = next
 	}
 
 	status := models.CrawlStatusCompleted
-	if failed > 0 && success == 0 {
-		// Every single page failed to fetch — mark the whole crawl as
-		// failed so dashboards can distinguish "all good" from "all
-		// broken". Mixed results stay "completed" so partial successes
-		// are visible.
+	if insertErr != nil || s.ctx.Err() != nil || success == 0 {
 		status = models.CrawlStatusFailed
 	}
 
+	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
+	defer done()
 	if err := s.crawlRepo.Complete(ctx, crawlID, storage.CompleteStats{
 		Status:      status,
-		TotalPages:  len(results),
+		TotalPages:  total,
 		Success:     success,
 		FailedPages: failed,
 	}); err != nil {
@@ -298,14 +303,24 @@ func (s *CrawlService) persistAndFinalize(crawlID int64, results []workers.Resul
 		return
 	}
 
-	log.Info().
-		Int64("crawl_id", crawlID).
-		Int("total", len(results)).
-		Int("success", success).
-		Int("failed", failed).
-		Int("discovery_errors", discoveryErrors).
-		Str("status", string(status)).
-		Msg("crawl complete")
+	log.Info().Int64("crawl_id", crawlID).Int("total", total).Int("success", success).
+		Int("failed", failed).Str("status", string(status)).AnErr("insert_error", insertErr).
+		Msg("crawl finished")
+}
+
+// savePages stores one batch and publishes the running totals.
+func (s *CrawlService) savePages(crawlID int64, pages []*models.Page, total, success, failed int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	if _, err := s.pageRepo.BulkInsert(ctx, pages); err != nil {
+		log.Error().Err(err).Int64("crawl_id", crawlID).Msg("bulk insert of pages failed")
+		return err
+	}
+	if err := s.crawlRepo.UpdateProgress(ctx, crawlID, total, success, failed); err != nil {
+		log.Warn().Err(err).Msg("progress update failed")
+	}
+	return nil
 }
 
 // markFailed is a tiny helper for the early-exit paths where the
@@ -349,7 +364,11 @@ func normalizeWebsite(raw string) (string, error) {
 		return "", fmt.Errorf("%w: only http and https are supported", ErrInvalidURL)
 	}
 
+	u.Host = strings.ToLower(u.Host)
 	u.Path = ""
+	u.RawPath = ""
+	u.Fragment = ""
+	u.User = nil
 	u.RawQuery = ""
 	return u.String(), nil
 }

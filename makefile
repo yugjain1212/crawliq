@@ -71,4 +71,4 @@ docker-down: ## Stop and remove the local stack.
 .PHONY: migrate
 migrate: ## Apply database migrations using goose.
 	@which goose >/dev/null || (echo "goose not installed. Run: go install github.com/pressly/goose/v3/cmd/goose@latest" && exit 1)
-	goose -dir migrations up "$(DB_URL)"
+	goose -dir migrations postgres "$(DB_URL)" up

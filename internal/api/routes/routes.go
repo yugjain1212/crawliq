@@ -62,6 +62,7 @@ func registerCrawlRoutes(router *gin.Engine, h *handlers.CrawlHandler) {
 		crawls.POST("", h.StartCrawl)
 		crawls.GET("/:id", h.GetCrawl)
 		crawls.GET("/:id/pages", h.GetCrawlPages)
+		crawls.GET("/:id/issues", h.GetCrawlIssues)
 		crawls.DELETE("/:id", h.DeleteCrawl)
 	}
 }

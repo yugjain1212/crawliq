@@ -44,10 +44,11 @@ services:
         echo "Applying migrations to crawliq database..."
         for f in /migrations/*.sql; do
           echo "  -> $$f"
-          PGPASSWORD=crawliq psql \
+          # Run only the "Up" half: psql ignores goose comments and
+          # would otherwise drop the tables it had just created.
+          sed '/+goose Down/,$$d' "$$f" | PGPASSWORD=crawliq psql \
             -h postgres -p 5432 -U crawliq -d crawliq \
-            -v ON_ERROR_STOP=1 \
-            -f "$$f"
+            -v ON_ERROR_STOP=1
         done
         echo "Migrations complete."
 
@@ -63,7 +64,7 @@ services:
       CRAWLIQ_DATABASE_USERNAME: crawliq
       CRAWLIQ_DATABASE_PASSWORD: crawliq
       CRAWLIQ_DATABASE_NAME: crawliq
-      CRAWLIQ_DATABASE_SSLMODE: disable
+      CRAWLIQ_DATABASE_SSL_MODE: disable
       CRAWLIQ_LOG_LEVEL: info
       CRAWLIQ_LOG_PRETTY: "false"
     ports:

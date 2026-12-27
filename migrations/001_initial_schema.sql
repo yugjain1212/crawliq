@@ -1,6 +1,6 @@
 -- +goose Up
 -- +goose StatementBegin
-CREATE TABLE crawls (
+CREATE TABLE IF NOT EXISTS crawls (
     id              BIGSERIAL PRIMARY KEY,
     website         TEXT        NOT NULL,
     status          TEXT        NOT NULL DEFAULT 'pending',
@@ -17,7 +17,7 @@ CREATE TABLE crawls (
 -- +goose StatementEnd
 
 -- +goose StatementBegin
-CREATE TABLE pages (
+CREATE TABLE IF NOT EXISTS pages (
     id                BIGSERIAL PRIMARY KEY,
     crawl_id          BIGINT      NOT NULL REFERENCES crawls(id) ON DELETE CASCADE,
     url               TEXT        NOT NULL,

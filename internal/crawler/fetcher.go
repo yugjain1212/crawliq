@@ -32,6 +32,17 @@ type FetchResult struct {
 type Fetcher struct {
 	client    *http.Client
 	userAgent string
+	maxBody   int64
+}
+
+const defaultMaxBody = 5 << 20 // 5 MiB
+
+// Configure sets the transport (SSRF guard) and the response size limit.
+func (f *Fetcher) Configure(t http.RoundTripper, maxBody int64) {
+	f.client.Transport = t
+	if maxBody > 0 {
+		f.maxBody = maxBody
+	}
 }
 
 // NewFetcher builds a Fetcher with the given per-request timeout,
@@ -57,6 +68,7 @@ func NewFetcher(timeout time.Duration, maxRedirects int, userAgent string) *Fetc
 	return &Fetcher{
 		client:    client,
 		userAgent: userAgent,
+		maxBody:   defaultMaxBody,
 	}
 }
 
@@ -82,9 +94,12 @@ func (f *Fetcher) Fetch(ctx context.Context, targetURL string) (*FetchResult, er
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, f.maxBody+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading response body: %w", err)
+	}
+	if int64(len(body)) > f.maxBody {
+		return nil, fmt.Errorf("response larger than %d bytes", f.maxBody)
 	}
 
 	finalURL := targetURL

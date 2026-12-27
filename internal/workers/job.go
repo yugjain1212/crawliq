@@ -22,6 +22,7 @@ type Result struct {
 	Title          *string
 	HTML           *string
 	Error          *string
+	Links          []string // absolute URLs found on the page
 }
 
 // Succeeded reports whether the worker actually managed to fetch the
