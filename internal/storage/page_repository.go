@@ -135,7 +135,7 @@ func (r *PageRepository) GetByCrawlID(ctx context.Context, crawlID int64, opts P
 
 	const query = `
 		SELECT id, crawl_id, url, status_code, content_type, content_length,
-		       response_time_ms, title, html, error, created_at
+		       response_time_ms, title, NULL::text, error, created_at
 		FROM pages
 		WHERE crawl_id = $1
 		ORDER BY id ASC
@@ -164,4 +164,25 @@ func (r *PageRepository) GetByCrawlID(ctx context.Context, crawlID int64, opts P
 	}
 
 	return pages, total, nil
+}
+// EachForAudit streams a crawl's pages one at a time.
+func (r *PageRepository) EachForAudit(ctx context.Context, crawlID int64, fn func(url string, status int, html string)) error {
+	const query = `SELECT url, COALESCE(status_code, 0), COALESCE(html, '') FROM pages WHERE crawl_id = $1 ORDER BY id`
+	rows, err := r.db.Query(ctx, query, crawlID)
+	if err != nil {
+		return fmt.Errorf("reading pages for audit: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			u, html string
+			status  int
+		)
+		if err := rows.Scan(&u, &status, &html); err != nil {
+			return fmt.Errorf("scanning page for audit: %w", err)
+		}
+		fn(u, status, html)
+	}
+	return rows.Err()
 }

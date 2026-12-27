@@ -185,3 +185,25 @@ func parseIntQuery(c *gin.Context, name string, def, min, max int) (int, error) 
 	}
 	return v, nil
 }
+
+// GetCrawlIssues handles GET /crawls/:id/issues, the SEO audit report.
+func (h *CrawlHandler) GetCrawlIssues(c *gin.Context) {
+	id, err := parseIDParam(c, "id")
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	issues, err := h.svc.GetCrawlIssues(c.Request.Context(), id)
+	if err != nil {
+		if errors.Is(err, service.ErrCrawlNotFound) {
+			response.NotFound(c, "crawl not found")
+			return
+		}
+		log.Error().Err(err).Int64("crawl_id", id).Msg("failed to audit crawl")
+		response.InternalError(c, "could not audit crawl")
+		return
+	}
+
+	response.Success(c, http.StatusOK, gin.H{"issues": issues, "total": len(issues)})
+}

@@ -25,9 +25,9 @@ func TestNormalizeWebsite(t *testing.T) {
 			want:  "https://example.com",
 		},
 		{
-			name:  "uppercase host normalized via url.Parse — case preserved",
+			name:  "uppercase host is lowercased",
 			input: "https://EXAMPLE.com",
-			want:  "https://EXAMPLE.com", // url.Parse preserves case
+			want:  "https://example.com", // host names are case-insensitive
 		},
 		{
 			name:  "missing scheme defaults to https",

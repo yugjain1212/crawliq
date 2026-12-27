@@ -10,6 +10,7 @@ import (
 
 type ParsedPage struct {
 	Title string
+	Links []string // href values exactly as written
 }
 
 func ParseHTML(body []byte) (*ParsedPage, error) {
@@ -20,8 +21,14 @@ func ParseHTML(body []byte) (*ParsedPage, error) {
 	}
 	title := strings.TrimSpace(doc.Find("title").First().Text())
 
+	var links []string
+	doc.Find("a[href]").Each(func(_ int, s *goquery.Selection) {
+		links = append(links, strings.TrimSpace(s.AttrOr("href", "")))
+	})
+
 	return &ParsedPage{
 		Title: title,
+		Links: links,
 	}, nil
 
 }

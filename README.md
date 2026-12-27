@@ -20,7 +20,7 @@ CrawlIQ is being built in phases, each a fully working milestone on its own:
 | Phase | Focus | Status |
 |-------|-------|--------|
 | **Phase 1** | Concurrent crawler: sitemap discovery, worker pool, HTML parsing, storage, REST API | ✅ Complete |
-| **Phase 2** | Technical SEO audits (meta tags, canonicals, broken links, structured data, accessibility) | ⬜ Planned |
+| **Phase 2** | Technical SEO audits (meta tags, canonicals, broken links, structured data, accessibility) | 🚧 Basic checks done |
 | **Phase 3** | AI Search Optimization (GEO): LLM readability, entity extraction, AI visibility scoring, embeddings | ⬜ Planned |
 | **Phase 4** | Monitoring: scheduled crawls, change detection, reports, notifications | ⬜ Planned |
 
@@ -200,6 +200,7 @@ methodically rather than all at once.
 | `POST` | `/crawls` | Start crawling a website |
 | `GET` | `/crawls/:id` | Get crawl status and stats |
 | `GET` | `/crawls/:id/pages` | List pages from a crawl (paginated, `?limit=&offset=`) |
+| `GET` | `/crawls/:id/issues` | SEO audit report for a crawl |
 | `GET` | `/pages/:id` | Get a single crawled page |
 | `DELETE` | `/crawls/:id` | Delete a crawl and its pages |
 
